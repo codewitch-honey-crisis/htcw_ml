@@ -1,6 +1,6 @@
 {
     "name": "htcw_ml",
-    "version": "0.2.10",
+    "version": "0.2.11",
     "description": "Provides classes for reading markup",
     "keywords": ["io","markup","html","xml"],
     "authors": {
@@ -11,8 +11,7 @@
     "frameworks": "*",
     "platforms": "*",
     "build": {
-        "unflags": "-std=gnu++11",
-        "flags": "-std=gnu++14"
+        "unflags": ["-std=gnu++11", "-std=c++11"]
     },
     "repository":
     {
@@ -20,7 +19,7 @@
         "url": "https://github.com/codewitch-honey-crisis/htcw_ml.git"
     },
     "dependencies": {
-        "codewitch-honey-crisis/htcw_io": "~1.4.3"
+        "codewitch-honey-crisis/htcw_io": "~1.4.4"
     },
     "examples": [
         {
