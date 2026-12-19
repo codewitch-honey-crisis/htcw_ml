@@ -44,6 +44,9 @@ namespace ml {
         virtual bool has_value() const=0;
         virtual bool has_content() const=0;
         virtual ml_node_type node_type() const=0;
+        /// @brief The location where the current node begins. For content split into chunks, where the chunk begins.
+        /// For errors and eof, where the reader stopped.
+        virtual io::text_location location() const=0;
     };
     template<size_t CaptureSize=1024,ml_entity_support EntitySupport=
 #ifndef HTCW_ML_HTML_ENTITIES    
@@ -68,6 +71,19 @@ namespace ml {
         int m_is_empty_elem;
         int m_denormalize_script_elements;
         char m_last_elem_name[CaptureSize];
+        // where the current node begins
+        io::text_location m_location;
+        // where the closing markup of the current construct begins (-->, ?>, closing quote, etc)
+        io::text_location m_pending;
+        inline void mark() {
+            m_location = m_source.location();
+        }
+        inline void mark_pending() {
+            m_pending = m_source.location();
+        }
+        static bool ends_unquoted_value(int32_t codepoint) {
+            return ls_type::is_whitespace(codepoint) || codepoint=='>';
+        }
         enum private_state {
             state_cdata = (int)ml_node_type::eof+1,
             state_content_unknown,
@@ -128,7 +144,7 @@ namespace ml {
         int read_content(uint32_t terminator) {
             m_is_empty_elem=0;
             int result = 0;
-            while(m_source.capture_capacity()-m_source.capture_size()>5 && (terminator!=0 || !(ls_type::is_whitespace(m_source.current()))|| m_source.current()=='/' || m_source.current()=='>' ) && ((int32_t)terminator)!=m_source.current() && m_source.more()) {
+            while(m_source.capture_capacity()-m_source.capture_size()>5 && (terminator!=0 || !ends_unquoted_value(m_source.current())) && ((int32_t)terminator)!=m_source.current() && m_source.more()) {
                 if(m_source.current()=='&') {
                     if(m_source.capture_capacity()-m_source.capture_size()<(lex_type::max_len*2)+1) {
                         // we'll need to flush to prevent a potential overflow
@@ -191,11 +207,13 @@ namespace ml {
                     return 1;
                 }
             }
+            check_unterminated();
             return 1;
         }
         
         int parse_pi_content() {
             m_state = (int)ml_node_type::pi_content;
+            mark();
             while(m_source.capture_capacity()-m_source.capture_size()>4 && m_source.more()) {
                 while(m_source.capture_capacity()-m_source.capture_size()>4 && m_source.current()!='?' && m_source.more()) {
                     m_source.capture(m_source.current());
@@ -205,6 +223,7 @@ namespace ml {
                     if(m_source.capture_capacity()-m_source.capture_size()<6) {
                         return 1;
                     }
+                    mark_pending();
                     if(!m_source.advance()) {
                         m_state = (int)ml_node_type::error_eof;
                         return 1;
@@ -217,10 +236,12 @@ namespace ml {
                     return 1;
                 }
             }
+            check_unterminated();
             return 1;
         }
         int parse_comment_content() {
             m_state = (int)ml_node_type::comment_content;
+            mark();
             while(m_source.capture_capacity()-m_source.capture_size()>4 && m_source.more()) {
                 while(m_source.capture_capacity()-m_source.capture_size()>4 && m_source.current()!='-' && m_source.more()) {
                     m_source.capture(m_source.current());
@@ -230,6 +251,7 @@ namespace ml {
                     if(m_source.capture_capacity()-m_source.capture_size()<7) {
                         return 1;
                     }
+                    mark_pending();
                     if(!m_source.advance()) {
                         m_state = (int)ml_node_type::error_eof;
                         return 1;
@@ -251,10 +273,12 @@ namespace ml {
                     return 1;
                 }
             }
+            check_unterminated();
             return 1;
         }
         int parse_script_content() {
             m_state = (int)state_script_content;
+            mark();
             while(m_source.capture_capacity()-m_source.capture_size()>4 && m_source.more()) {
                 while(m_source.capture_capacity()-m_source.capture_size()>4 && m_source.current()!='<' && m_source.more()) {
                     m_source.capture(m_source.current());
@@ -266,6 +290,7 @@ namespace ml {
                     }
                 }
                 // </script>
+                mark_pending();
                 char buf[10];
                 buf[0]='<';
                 buf[1]='/';
@@ -291,21 +316,31 @@ namespace ml {
                 return 1;
                 
             }
+            check_unterminated();
             return 1;
         }
         int parse_notation_content() {
             m_state = (int)ml_node_type::notation_content;
+            mark();
             while(m_source.capture_capacity()-m_source.capture_size()>4 && m_source.more()) {
                 while(m_source.capture_capacity()-m_source.capture_size()>4 && m_source.current()!='>' && m_source.more()) {
                     m_source.capture(m_source.current());
                     m_source.advance();
                 }
                 if(m_source.current()=='>') {
+                    mark_pending();
                     m_state = state_notation_final;
                     return 1;
                 }
             }
+            check_unterminated();
             return 1;
+        }
+        // if the input ran out inside a construct, report it once whatever was captured has been returned
+        void check_unterminated() {
+            if(!m_source.more() && 0==m_source.capture_size()) {
+                m_state = (int)ml_node_type::error_eof;
+            }
         }
         inline int has_error() const {
             return 0>m_state;
@@ -316,16 +351,36 @@ namespace ml {
             }
         }
         
+        // checks for the end of an attribute value after read_content()
+        void end_attribute_value() {
+            if(m_end_quote==0) {
+                if(ends_unquoted_value(m_source.current()) || !m_source.more()) {
+                    mark_pending();
+                    // leave '>' for the tag. whitespace is skipped later
+                    m_state = state_attribute_value_final;
+                    return;
+                }
+            } else if(m_end_quote==m_source.current()) {
+                mark_pending();
+                m_source.advance();
+                m_state = state_attribute_value_final;
+                return;
+            } else if(!m_source.more()) {
+                m_state = (int)ml_node_type::error_eof;
+                return;
+            }
+            m_state = state_attribute_value_part;
+        }
         int parse_attribute_value_or_attribute_name_or_content_or_end_element() {
             if(m_state==state_attribute_value_part) {
                 // continuation
                 m_source.clear_capture();    
+                mark();
                 read_content(m_end_quote);
-                if((m_end_quote==0&&ls_type::is_whitespace(m_source.current())) ||
-                    m_end_quote==m_source.current()) {
-                    m_source.advance();
-                    m_state = state_attribute_value_final;
+                if(has_error()) {
+                    return 1;
                 }
+                end_attribute_value();
                 return 1;
             }
             if(0>m_state) {
@@ -356,14 +411,12 @@ namespace ml {
                     }
                     m_state = state_attribute_value_part;
                 }
+                mark();
                 read_content(m_end_quote);
-                if((m_end_quote==0&&ls_type::is_whitespace(m_source.current())) || m_end_quote==m_source.current()) {
-                    m_source.advance();
-                    m_state = state_attribute_value_final;
-                } else {
-                    m_state = state_attribute_value_part;
+                if(has_error()) {
+                    return 1;
                 }
-
+                end_attribute_value();
                 return 1;
             }
             m_source.skip(ls_type::is_whitespace);
@@ -378,18 +431,21 @@ namespace ml {
                 return 1;
             }
             m_source.clear_capture();
-            
+            mark();
             switch(m_source.current()) {
                 case '/':
                     m_is_empty_elem=1;
                     if(!m_source.advance()) {
                         m_state = (int)ml_node_type::error_eof;
+                        return 1;
                     }
                     if(m_source.current()!='>') {
                         m_state= (int)ml_node_type::error_syntax;
+                        return 1;
                     }
                     if(!m_source.capture_fill(m_last_elem_name)) {
                         m_state = (int)ml_node_type::error_overflow;
+                        return 1;
                     }
                     m_state = (int)ml_node_type::element_end;
                     return 1;
@@ -433,11 +489,15 @@ namespace ml {
                 }
             }
             m_source.clear_capture();
+            mark();
             if(read_content('<')) {
-                m_state = (int)ml_node_type::content;
+                if(!has_error()) {
+                    m_state = (int)ml_node_type::content;
+                }
                 return 1;
             }
             if('<'==m_source.current()) {
+                mark();
                 if(!m_source.advance()) {
                     m_state = (int)ml_node_type::error_eof;
                     return 1;
@@ -516,6 +576,7 @@ namespace ml {
                             m_source.skip(ls_type::is_whitespace);
                         } else if('?'!=m_source.current()) {
                             m_state = (int)ml_node_type::error_syntax;
+                            return 1;
                         }
                         m_state = (int)ml_node_type::pi;
                         return 1;
@@ -558,23 +619,58 @@ namespace ml {
         }
     public:
         constexpr static const size_t capture_size = CaptureSize;
-        ml_reader_ex(io::stream* in) : m_state(0),m_source(in)  {
-            m_denormalize_script_elements = 1;
-            *m_last_elem_name = 0;
-            m_depth  = 0;
+        /// @brief Constructs a reader over UTF-8 input
+        /// @param in The input stream
+        ml_reader_ex(io::stream* in) : ml_reader_ex(in,io::text_encoding::utf8) {
         }
-        ml_reader_ex() : m_state(0),m_source(nullptr)  {
-            m_denormalize_script_elements = 1;
+        /// @brief Constructs a reader over input in the given encoding
+        /// @param in The input stream
+        /// @param encoding The encoding of the input. Values are always reported as UTF-8.
+        ml_reader_ex(io::stream* in, const io::text_encoder& encoding) :
+                m_state(0),
+                m_depth(0),
+                m_source(in,encoding),
+                m_end_quote(0),
+                m_is_empty_elem(0),
+                m_denormalize_script_elements(1) {
             *m_last_elem_name = 0;
-            m_depth = 0;
         }
+        /// @brief Constructs a reader with no input. Call set() before reading.
+        ml_reader_ex() : ml_reader_ex(nullptr,io::text_encoding::utf8) {
+        }
+        /// @brief Sets a new UTF-8 input stream and resets the reader
+        /// @param stream The input stream
         void set(io::stream& stream) {
+            set(stream,io::text_encoding::utf8);
+        }
+        /// @brief Sets a new input stream and resets the reader
+        /// @param stream The input stream
+        /// @param encoding The encoding of the input. Values are always reported as UTF-8.
+        void set(io::stream& stream, const io::text_encoder& encoding) {
             if(stream.caps().read==0) {
                 return;
             }
-            m_source = &stream;
+            m_source = ls_type(&stream,encoding,m_source.tab_width());
+            m_location = io::text_location();
+            m_pending = io::text_location();
+            m_state = 0;
+            m_end_quote = 0;
+            m_is_empty_elem = 0;
             *m_last_elem_name = 0;
             m_depth = 0;
+        }
+        /// @brief The encoding of the input
+        /// @return The text encoder
+        const io::text_encoder& encoding() const {
+            return m_source.encoding();
+        }
+        /// @brief The number of columns between tab stops, used for location(). Defaults to 4.
+        uint16_t tab_width() const {
+            return m_source.tab_width();
+        }
+        /// @brief Sets the number of columns between tab stops, used for location(). Kept across set().
+        void tab_width(uint16_t value) {
+            m_source.tab_width(value);
         }
         virtual int depth() const override {
             return m_depth;
@@ -599,6 +695,20 @@ namespace ml {
             m_denormalize_script_elements = value;
         }
         virtual bool read() override {
+            const bool result = read_impl();
+            if(has_error() || m_state==(int)ml_node_type::eof) {
+                // errors and eof report where the reader stopped
+                mark();
+            }
+            return result;
+        }
+        /// @brief The location where the current node begins. For content split into chunks, where the chunk begins.
+        /// For errors and eof, where the reader stopped.
+        virtual io::text_location location() const override {
+            return m_location;
+        }
+    private:
+        bool read_impl() {
             m_source.ensure_started();
             m_source.clear_capture();
             do {
@@ -608,14 +718,18 @@ namespace ml {
                     case state_content_unknown:
                         return parse_element_or_comment_or_pi_or_notation_or_content_or_end_element_or_eof();
                     case state_cdata:
+                        mark();
                         return parse_cdata_part();
                     case state_comment_final:
+                        m_location = m_pending;
                         m_state = (int)ml_node_type::comment_end;
                         return 1;
                     case state_pi_final:
+                        m_location = m_pending;
                         m_state = (int)ml_node_type::pi_end;
                         return 1;
                     case state_script_final:
+                        m_location = m_pending;
                         if(!m_source.capture_fill(m_last_elem_name)) {
                             m_state = (int)ml_node_type::error_overflow;
                             return 1;
@@ -627,9 +741,11 @@ namespace ml {
                     case state_attribute_value_part:
                         return parse_attribute_value_or_attribute_name_or_content_or_end_element();
                     case state_notation_final:
+                        m_location = m_pending;
                         m_state = (int)ml_node_type::notation_end;
                         return 1;
                     case state_attribute_value_final:
+                        m_location = m_pending;
                         m_state = (int)ml_node_type::attribute_end;
                         return 1;
                     case (int)ml_node_type::element:                        
@@ -659,6 +775,7 @@ namespace ml {
                     case (int)ml_node_type::comment_end:
                         if(m_source.current()!='>') {
                             m_state = (int)ml_node_type::error_syntax;
+                            return false;
                         }
                         m_source.advance();
                         m_state = state_content_unknown;
@@ -667,6 +784,7 @@ namespace ml {
             } while(m_state==state_content_unknown) ;
             return false;
         }
+    public:
         virtual bool skip_to_end_element() override {
             if(node_type()==ml_node_type::element_end) {
                 return true;
@@ -792,61 +910,91 @@ namespace ml {
             return false;
         }
     private:
-        int lex_entity() {
-            uint32_t buf[lex_type::max_len];
-            helpers::entity_lex_state s;
-            s.state = 0;
-            s.last_match_state = 0;
-            s.accept = lex_type::none;
-            s.buf = buf;
-            s.buflen = 0;
-            s.num = 0;
-            s.flags = 0;
-            while(0!=lex_type::lex_entity_part(m_source.current(),&s)) {
+        // current is the '#' of a numeric character reference. Returns the codepoint,
+        // or on malformed input captures all but the last consumed character and returns
+        // that, leaving the offending character current (the same contract as the DFA path)
+        int lex_numeric_entity() {
+            char buf[12];
+            size_t len = 0;
+            buf[len++]='&';
+            buf[len++]='#';
+            bool hex = false;
+            uint32_t num = 0;
+            size_t digits = 0;
+            if(!m_source.advance()) {
+                m_state = (int)ml_node_type::error_eof;
+                return 0;
+            }
+            if(m_source.current()=='x' || m_source.current()=='X') {
+                hex = true;
+                buf[len++]=(char)m_source.current();
                 if(!m_source.advance()) {
                     m_state = (int)ml_node_type::error_eof;
                     return 0;
                 }
-                switch(s.flags) {
-                    case 0:
-                        switch(m_source.current()) {
-                            case '#':
-                                s.flags = 1;
-                                break;
-                            case 'x':
-                            case 'X':
-                                s.flags = 2;
-                                break;;
-                        }
-                        break;
-                    case 1:
-                        if(m_source.current()>='0'&&m_source.current()<='9') {
-                            s.num*=10;
-                            s.num+=m_source.current()-'0';
-                        } else {
-                            s.flags = 3;
-                        }
-                        break;
-                    case 2:
-                        if(m_source.current()>='0'&&m_source.current()<='9') {
-                            s.num*=16;
-                            s.num+=m_source.current()-'0';
-                        } else if(m_source.current()>='A'&&m_source.current()<='F') {
-                            s.num*=16;
-                            s.num+=(m_source.current()-'A')+10;
-                        } else if(m_source.current()>='a'&&m_source.current()<='f') {
-                            s.num*=16;
-                            s.num+=(m_source.current()-'a')+10;
-                        } else {
-                            s.flags = 3;
-                        }
-                        break;
+            }
+            const size_t max_digits = hex?6:7;
+            while(digits<max_digits) {
+                const int32_t ch = m_source.current();
+                int d;
+                if(ch>='0' && ch<='9') {
+                    d = ch-'0';
+                } else if(hex && ch>='A' && ch<='F') {
+                    d = ch-'A'+10;
+                } else if(hex && ch>='a' && ch<='f') {
+                    d = ch-'a'+10;
+                } else {
+                    break;
+                }
+                num = num*(hex?16:10)+d;
+                buf[len++]=(char)ch;
+                ++digits;
+                if(!m_source.advance()) {
+                    m_state = (int)ml_node_type::error_eof;
+                    return 0;
                 }
             }
-            unsigned int acc = lex_type::accept(s.state);
-            if(acc<2) {
-                acc = s.num;
-            } 
+            if(digits>0 && m_source.current()==';') {
+                m_source.advance();
+                if(num==0 || num>0x10FFFF || (num>=0xD800 && num<=0xDFFF)) {
+                    // not a legal character
+                    return 0;
+                }
+                return (int)num;
+            }
+            // malformed: pass the text through as is
+            for(size_t i = 0;i<len-1;++i) {
+                if(!m_source.capture(buf[i])) {
+                    m_state = (int)ml_node_type::error_overflow;
+                }
+            }
+            return buf[len-1];
+        }
+        int lex_entity() {
+            uint32_t buf[lex_type::max_len];
+            helpers::entity_lex_state s;
+            s.state = 0;
+            s.buf = buf;
+            s.buflen = 0;
+            // consume the '&' through the DFA, then handle numeric references
+            // (&#65; and &#x41;) by hand. The DFA only knows named entities.
+            if(0==lex_type::lex_entity_part(m_source.current(),&s)) {
+                return 0;
+            }
+            if(!m_source.advance()) {
+                m_state = (int)ml_node_type::error_eof;
+                return 0;
+            }
+            if(m_source.current()=='#') {
+                return lex_numeric_entity();
+            }
+            while(0!=lex_type::lex_entity_part(m_source.current(),&s)) {
+                if(!m_source.advance()) {
+                    // end of input. accept what we have, if anything
+                    break;
+                }
+            }
+            const unsigned int acc = lex_type::accept(s.state);
             if(acc!=lex_type::none) {
                 return acc;
             } 
